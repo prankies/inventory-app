@@ -122,11 +122,12 @@ const PaperStock = ({ token, notify, currentUser, isAdmin, onUnauthorized }) => 
           openLedger={(id) => { setLedgerItem(String(id)); setTab('ledger'); }} />
       )}
       {tab === 'count' && (
-        <CountTab items={active} call={call} notify={notify} currentUser={currentUser} reload={loadItems} />
+        <CountTab items={active} call={call} notify={notify} currentUser={currentUser}
+          isAdmin={isAdmin} reload={loadItems} />
       )}
       {tab === 'ledger' && (
         <LedgerTab items={items} call={call} notify={notify} currentUser={currentUser}
-          itemId={ledgerItem} setItemId={setLedgerItem} />
+          isAdmin={isAdmin} reloadItems={loadItems} itemId={ledgerItem} setItemId={setLedgerItem} />
       )}
       {(tab === 'in' || tab === 'out') && (
         <EntryTab key={tab} kind={tab} items={active} call={call} notify={notify} isAdmin={isAdmin}
@@ -836,7 +837,7 @@ const ReportTab = ({ call, notify, currentUser }) => {
 };
 
 // ---- Physical count ---------------------------------------------------------
-const CountTab = ({ items, call, notify, currentUser, reload }) => {
+const CountTab = ({ items, call, notify, currentUser, isAdmin, reload }) => {
   const [date, setDate] = useState(istToday());
   const [note, setNote] = useState('');
   const [fullCount, setFullCount] = useState(false);
@@ -846,6 +847,7 @@ const CountTab = ({ items, call, notify, currentUser, reload }) => {
   const [history, setHistory] = useState([]);
   const [openId, setOpenId] = useState(null);
   const [detail, setDetail] = useState(null);
+  const [undo, setUndo] = useState(null);   // {id, reason} while voiding a whole count
 
   const loadHistory = useCallback(async () => {
     const { ok, data } = await call('/verifications');
@@ -890,6 +892,18 @@ const CountTab = ({ items, call, notify, currentUser, reload }) => {
     await reload(); await loadHistory();
     notify(`Count saved — ${data.items_counted} counted, ${data.items_adjusted} corrected` +
       (data.items_adjusted ? `, net ${diffText(data.net_cartons, data.net_reams) || 'nil'}.` : '.'), 'success');
+  };
+
+  const voidCount = async () => {
+    setBusy(true);
+    const { ok, data } = await call(`/verifications/${undo.id}/void`, {
+      method: 'POST', body: JSON.stringify({ reason: undo.reason }),
+    });
+    setBusy(false);
+    if (!ok) { notify(data.error || 'Could not void the count', 'error'); return; }
+    setUndo(null); setOpenId(null);
+    await reload(); await loadHistory();
+    notify(`Count voided — ${data.voided} correction(s) undone and the stock put back.`, 'success');
   };
 
   const printSheet = () => {
@@ -995,11 +1009,12 @@ const CountTab = ({ items, call, notify, currentUser, reload }) => {
         ) : (
           <div className="table-wrap">
             <table className="paper-table">
-              <thead><tr><th>Date</th><th className="num">Counted</th><th className="num">Corrected</th><th className="num">Net change</th><th>By</th></tr></thead>
+              <thead><tr><th>Date</th><th className="num">Counted</th><th className="num">Corrected</th><th className="num">Net change</th><th>By</th><th></th></tr></thead>
               <tbody>
                 {history.map(h => (
                   <React.Fragment key={h.id}>
-                    <tr onClick={() => setOpenId(openId === h.id ? null : h.id)} style={{ cursor: 'pointer' }}>
+                    <tr onClick={() => setOpenId(openId === h.id ? null : h.id)}
+                      style={{ cursor: 'pointer', ...(h.voided ? { opacity: .45 } : {}) }}>
                       <td style={{ fontWeight: 600, color: 'var(--text)' }}>
                         {prettyDay(h.verify_date)}{h.full_count && <span className="pill" style={{ marginLeft: 6, background: '#fff7ed', color: '#b45309' }}>full</span>}
                         {h.note && <div style={{ fontSize: 11, color: 'var(--text-3)' }}>{h.note}</div>}
@@ -1008,9 +1023,35 @@ const CountTab = ({ items, call, notify, currentUser, reload }) => {
                       <td className="num">{h.items_adjusted}</td>
                       <td className="num" style={{ fontWeight: 700 }}>{diffText(h.net_cartons, h.net_reams) || 'nil'}</td>
                       <td style={{ fontSize: 12, color: 'var(--text-3)' }}>{String(h.verified_by).split('@')[0]}</td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        {h.voided
+                          ? <span style={{ fontSize: 11, color: 'var(--red)', fontWeight: 700 }}>voided</span>
+                          : (isAdmin || (h.verified_by === currentUser && h.verify_date === istToday())) && (
+                            <button className="btn btn-red btn-sm" title="Undo this count"
+                              onClick={ev => { ev.stopPropagation(); setUndo({ id: h.id, reason: '' }); }}>&#128465; Void</button>
+                          )}
+                      </td>
                     </tr>
+                    {undo && undo.id === h.id && (
+                      <tr><td colSpan={6} style={{ background: '#fef2f2' }}>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <span style={{ color: '#991b1b', fontWeight: 700, fontSize: 13 }}>
+                            Undo this count? Its {h.items_adjusted} correction(s) are voided and the stock goes back to what it was.
+                          </span>
+                          <input className="input" style={{ marginBottom: 0, flex: '1 1 160px', padding: '5px 9px' }} autoFocus
+                            placeholder="Reason (optional)" value={undo.reason}
+                            onClick={ev => ev.stopPropagation()}
+                            onChange={ev => setUndo({ ...undo, reason: ev.target.value })}
+                            onKeyDown={ev => { if (ev.key === 'Enter') voidCount(); if (ev.key === 'Escape') setUndo(null); }} />
+                          <button className="btn btn-red btn-sm" disabled={busy}
+                            onClick={ev => { ev.stopPropagation(); voidCount(); }}>{busy ? 'Voiding…' : 'Void the count'}</button>
+                          <button className="btn btn-light btn-sm"
+                            onClick={ev => { ev.stopPropagation(); setUndo(null); }}>Cancel</button>
+                        </div>
+                      </td></tr>
+                    )}
                     {openId === h.id && (
-                      <tr><td colSpan={5} style={{ background: 'var(--surface-2)' }}>
+                      <tr><td colSpan={6} style={{ background: 'var(--surface-2)' }}>
                         {!detail ? 'Loading…' : detail.lines.length === 0 ? 'Everything matched — nothing was corrected.' : (
                           <table className="paper-table">
                             <thead><tr><th>Paper</th><th className="num">System</th><th className="num">Counted</th><th className="num">Difference</th></tr></thead>
@@ -1040,11 +1081,14 @@ const CountTab = ({ items, call, notify, currentUser, reload }) => {
 };
 
 // ---- One paper's ledger -----------------------------------------------------
-const LedgerTab = ({ items, call, notify, currentUser, itemId, setItemId }) => {
+const LedgerTab = ({ items, call, notify, currentUser, isAdmin, reloadItems, itemId, setItemId }) => {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [voiding, setVoiding] = useState(null);   // {id, reason}
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!itemId) { setData(null); return; }
@@ -1058,7 +1102,20 @@ const LedgerTab = ({ items, call, notify, currentUser, itemId, setItemId }) => {
       setLoading(false);
     });
     return () => { live = false; };
-  }, [call, itemId, from, to, notify]);
+  }, [call, itemId, from, to, notify, reloadKey]);
+
+  const confirmVoid = async () => {
+    setBusy(true);
+    const { ok, data: d } = await call(`/movements/${voiding.id}/void`, {
+      method: 'POST', body: JSON.stringify({ reason: voiding.reason }),
+    });
+    setBusy(false);
+    if (!ok) { notify(d.error || 'Could not void the entry', 'error'); return; }
+    setVoiding(null);
+    setReloadKey(k => k + 1);
+    await reloadItems();
+    notify('Entry voided and the stock put back.', 'success');
+  };
 
   const rows = data?.rows || [];
   const bf = data?.brought_forward;
@@ -1140,7 +1197,7 @@ const LedgerTab = ({ items, call, notify, currentUser, itemId, setItemId }) => {
             <table className="paper-table">
               <thead><tr>
                 <th>Date</th><th>Entry</th><th className="num">Ctn</th><th className="num">Ream</th>
-                <th>Party / Reference</th><th className="num">Balance</th><th>By</th>
+                <th>Party / Reference</th><th className="num">Balance</th><th>By</th><th></th>
               </tr></thead>
               <tbody>
                 <tr style={{ background: 'var(--surface-2)' }}>
@@ -1149,12 +1206,15 @@ const LedgerTab = ({ items, call, notify, currentUser, itemId, setItemId }) => {
                   <td className="num">—</td><td className="num">—</td>
                   <td style={{ fontSize: 12, color: 'var(--text-3)' }}>{bf?.entries || 0} earlier entr{(bf?.entries === 1) ? 'y' : 'ies'}</td>
                   <td className="num" style={{ fontWeight: 700 }}>{cr(bf?.cartons, bf?.reams)}</td>
-                  <td></td>
+                  <td></td><td></td>
                 </tr>
                 {rows.map(r => {
                   const skin = TYPE_SKIN[r.movement_type] || TYPE_SKIN.OPEN_CARTON;
+                  const canVoid = !r.voided && !r.parent_id
+                    && (isAdmin || (r.action_by === currentUser && r.entry_date === istToday()));
                   return (
-                    <tr key={r.id} style={r.voided ? { opacity: .45 } : undefined}>
+                    <React.Fragment key={r.id}>
+                    <tr style={r.voided ? { opacity: .45 } : undefined}>
                       <td style={{ whiteSpace: 'nowrap' }}>{prettyDay(r.entry_date)}</td>
                       <td>
                         <span className="pill" style={{ background: skin.bg, color: skin.fg }}>{TYPE_LABEL[r.movement_type]}</span>
@@ -1169,7 +1229,27 @@ const LedgerTab = ({ items, call, notify, currentUser, itemId, setItemId }) => {
                       <td style={{ fontSize: 12 }}>{[r.party, r.reference, r.remarks].filter(Boolean).join(' · ') || '-'}</td>
                       <td className="num" style={{ fontWeight: 700, whiteSpace: 'nowrap' }}>{r.voided ? '—' : cr(r.bal_c, r.bal_r)}</td>
                       <td style={{ fontSize: 12, color: 'var(--text-3)' }}>{String(r.action_by).split('@')[0]}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        {canVoid && <button className="btn btn-red btn-sm" title="Void this entry"
+                          onClick={() => setVoiding({ id: r.id, reason: '' })}>&#128465;</button>}
+                      </td>
                     </tr>
+                    {voiding && voiding.id === r.id && (
+                      <tr><td colSpan={8} style={{ background: '#fef2f2' }}>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <span style={{ color: '#991b1b', fontWeight: 700, fontSize: 13 }}>
+                            Void this {(TYPE_LABEL[r.movement_type] || 'entry').toLowerCase()} of {diffText(r.cartons, r.reams) || '0'}? The stock goes back.
+                          </span>
+                          <input className="input" style={{ marginBottom: 0, flex: '1 1 160px', padding: '5px 9px' }} autoFocus
+                            placeholder="Reason (optional)" value={voiding.reason}
+                            onChange={ev => setVoiding({ ...voiding, reason: ev.target.value })}
+                            onKeyDown={ev => { if (ev.key === 'Enter') confirmVoid(); if (ev.key === 'Escape') setVoiding(null); }} />
+                          <button className="btn btn-red btn-sm" disabled={busy} onClick={confirmVoid}>{busy ? 'Voiding…' : 'Void it'}</button>
+                          <button className="btn btn-light btn-sm" onClick={() => setVoiding(null)}>Cancel</button>
+                        </div>
+                      </td></tr>
+                    )}
+                    </React.Fragment>
                   );
                 })}
               </tbody>

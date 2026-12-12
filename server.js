@@ -429,6 +429,9 @@ const initPaperDB = async () => {
       diff_c REAL NOT NULL, diff_r REAL NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_paper_vlines ON paper_verification_lines (verification_id);
+    ALTER TABLE paper_verifications ADD COLUMN IF NOT EXISTS voided BOOLEAN DEFAULT FALSE;
+    ALTER TABLE paper_verifications ADD COLUMN IF NOT EXISTS voided_by TEXT;
+    ALTER TABLE paper_verifications ADD COLUMN IF NOT EXISTS voided_at TIMESTAMPTZ;
   `);
 };
 
@@ -1823,6 +1826,63 @@ app.get('/api/paper/verifications/:id', auth, async (req, res) => {
      JOIN paper_items p ON p.id = l.item_id WHERE l.verification_id = $1 ORDER BY p.sort_order, p.id`,
     [req.params.id]);
   res.json({ ...header, lines: lines.map(l => ({ ...l, label: paperLabel(l) })) });
+});
+
+// Undo a count that was entered wrongly: every correction it made is voided
+// and the stock goes back to what it was. Counts recorded before this existed
+// carry no link to their movements, so each stored line is matched to its
+// ADJUST movement by paper, date, reference and the exact difference.
+app.post('/api/paper/verifications/:id/void', auth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [header] } = await client.query(
+      `SELECT v.*, (v.created_at AT TIME ZONE 'Asia/Kolkata')::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date AS today
+       FROM paper_verifications v WHERE id = $1 FOR UPDATE`, [req.params.id]);
+    if (!header) throw Object.assign(new Error('That count no longer exists'), { status: 404 });
+    if (header.voided) throw Object.assign(new Error('That count is already voided'), { status: 400 });
+    if (req.user.role !== 'admin' && (header.verified_by !== req.user.email || !header.today)) {
+      throw Object.assign(new Error('Only the person who posted this count, on the same day, or an owner can void it'), { status: 403 });
+    }
+
+    const { rows: lines } = await client.query(
+      'SELECT * FROM paper_verification_lines WHERE verification_id = $1 ORDER BY id', [req.params.id]);
+    const reason = String(req.body?.reason || '').trim();
+    let voided = 0;
+    const missing = [];
+
+    for (const l of lines) {
+      await client.query('SELECT id FROM paper_items WHERE id = $1 FOR UPDATE', [l.item_id]);
+      const { rows: [mv] } = await client.query(
+        `SELECT id FROM paper_movements
+         WHERE item_id = $1 AND movement_type = 'ADJUST' AND entry_date = $2
+           AND reference = $3 AND cartons = $4 AND reams = $5 AND NOT voided
+         ORDER BY id LIMIT 1 FOR UPDATE`,
+        [l.item_id, header.verify_date, `COUNT-${header.verify_date}`, l.diff_c, l.diff_r]);
+      if (!mv) { missing.push(l.item_id); continue; }       // already voided by hand
+      await client.query(
+        `UPDATE paper_movements SET voided = TRUE, voided_by = $1, voided_at = NOW(), void_reason = $2 WHERE id = $3`,
+        [req.user.email, `Count of ${header.verify_date} voided${reason ? ' -- ' + reason : ''}`, mv.id]);
+      voided++;
+      const stock = await paperStock(client, l.item_id);
+      if (stock.cartons < 0 || stock.reams < 0) {
+        throw Object.assign(new Error(
+          'Undoing this count would leave negative stock, because the paper has moved since. ' +
+          'Void the later entries first, or post a fresh count with the right figures.'), { status: 409 });
+      }
+    }
+
+    await client.query(
+      'UPDATE paper_verifications SET voided = TRUE, voided_by = $1, voided_at = NOW() WHERE id = $2',
+      [req.user.email, header.id]);
+    await client.query('COMMIT');
+    res.json({ voided, already_gone: missing.length, lines: lines.length });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(err.status || 500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
 });
 
 // A carton opened by an issue adds reams_per_carton loose reams. When that
