@@ -55,6 +55,12 @@ const InventoryApp = () => {
 
   // Godown management
   const [editingGodowns, setEditingGodowns] = useState(false);
+  // Owner-only: accounts that can sign in (staff, owners, the DM-POS link).
+  const [showUsers, setShowUsers] = useState(false);
+  const [users, setUsers] = useState([]);
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPass, setNewUserPass] = useState('');
+  const [newUserRole, setNewUserRole] = useState('staff');
   const [newGodownName, setNewGodownName] = useState('');
   const [renamingGodown, setRenamingGodown] = useState(null);
   const [renameValue, setRenameValue] = useState('');
@@ -306,13 +312,39 @@ const InventoryApp = () => {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  const loadUsers = async () => {
+    const res = await fetch(`${API}/users`, { headers: { Authorization: token } });
+    const data = await res.json().catch(() => []);
+    if (res.ok) setUsers(data); else notify(data.error || 'Could not load accounts', 'error');
+  };
+  const addUser = async (e) => {
+    e.preventDefault();
+    const res = await fetch(`${API}/users`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: token },
+      body: JSON.stringify({ email: newUserEmail.trim(), password: newUserPass, role: newUserRole }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return notify(data.error || 'Could not add the account', 'error');
+    notify(`Account ${data.email} added`, 'success');
+    setNewUserEmail(''); setNewUserPass(''); setNewUserRole('staff');
+    loadUsers();
+  };
+  const removeUser = async (u) => {
+    if (!window.confirm(`Remove the account ${u.email}? They will be signed out everywhere.`)) return;
+    const res = await fetch(`${API}/users/${u.id}`, { method: 'DELETE', headers: { Authorization: token } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return notify(data.error || 'Could not remove the account', 'error');
+    notify(`Account ${u.email} removed`, 'success');
+    loadUsers();
+  };
+
   // Accordion: opening one tool panel closes the others so they don't stack
   const togglePanel = (name) => {
     if (page !== 'main') goPage('main');
     const state = {
       master: showMasterImport, issue: showIssueSlip, transfer: showTransfer,
       upload: showUpload, import: showImport, ledger: showLedger,
-      godowns: editingGodowns, daily: showDaily, verify: showVerify,
+      godowns: editingGodowns, daily: showDaily, verify: showVerify, users: showUsers,
     };
     const willOpen = !state[name];
     setShowMasterImport(name === 'master' && willOpen);
@@ -324,6 +356,8 @@ const InventoryApp = () => {
     setEditingGodowns(name === 'godowns' && willOpen);
     setShowDaily(name === 'daily' && willOpen);
     setShowVerify(name === 'verify' && willOpen);
+    setShowUsers(name === 'users' && willOpen);
+    if (willOpen && name === 'users') loadUsers();
     if (willOpen && name === 'ledger') loadLedger();
     if (willOpen && name === 'verify') loadVerifyHistory();
     // the day sheet loads itself from the showDaily/dailyDate effect below
@@ -1035,6 +1069,7 @@ const InventoryApp = () => {
           <button className={`nav-btn ${page==='main'&&showVerify?'active':''}`} onClick={()=>togglePanel('verify')}>✅ Verify Stock</button>
           <button className={`nav-btn ${page==='main'&&showLedger?'active':''}`} onClick={()=>togglePanel('ledger')}>📒 Ledger</button>
           {isAdmin && <button className={`nav-btn ${page==='main'&&editingGodowns?'active':''}`} onClick={()=>togglePanel('godowns')}>🏭 Godowns</button>}
+          {isAdmin && <button className={`nav-btn ${page==='main'&&showUsers?'active':''}`} onClick={()=>togglePanel('users')}>👥 Users</button>}
           <button className="nav-btn danger" onClick={handleLogout}>🚪 Sign Out</button>
         </div>
       </div>
@@ -2060,6 +2095,31 @@ const InventoryApp = () => {
                       <button className="btn btn-red btn-sm" onClick={()=>deleteGodown(g)}>🗑</button>
                     </>
                   )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Accounts (owner only) */}
+        {showUsers && isAdmin && (
+          <div className="card">
+            <div className="card-title">👥 Users</div>
+            <form onSubmit={addUser} style={{display:'flex',gap:10,marginBottom:16,flexWrap:'wrap'}}>
+              <input className="input" style={{marginBottom:0,flex:'2 1 180px'}} placeholder="Login name or email" value={newUserEmail} onChange={e=>setNewUserEmail(e.target.value)} autoComplete="off" />
+              <input className="input" style={{marginBottom:0,flex:'1 1 140px'}} type="password" placeholder="Password (8+ characters)" value={newUserPass} onChange={e=>setNewUserPass(e.target.value)} autoComplete="new-password" />
+              <select className="input" style={{marginBottom:0,flex:'0 1 130px'}} value={newUserRole} onChange={e=>setNewUserRole(e.target.value)}>
+                <option value="staff">Staff</option>
+                <option value="admin">Owner</option>
+              </select>
+              <button className="btn btn-green" type="submit" disabled={!newUserEmail.trim() || newUserPass.length < 8}>Add</button>
+            </form>
+            <div style={{display:'flex',flexDirection:'column',gap:8}}>
+              {users.map(u=>(
+                <div key={u.id} style={{display:'flex',alignItems:'center',gap:8,background:'#f8fafc',borderRadius:8,padding:'8px 12px'}}>
+                  <span style={{flex:1,fontWeight:600}}>{u.email}</span>
+                  <span style={{fontSize:12,color:'#64748b'}}>{u.role === 'admin' ? 'Owner' : 'Staff'}</span>
+                  {u.email !== currentUser && <button className="btn btn-red btn-sm" onClick={()=>removeUser(u)}>🗑</button>}
                 </div>
               ))}
             </div>
